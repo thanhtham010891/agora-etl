@@ -140,6 +140,39 @@ pipeline = (
 
 `checkpoint_every=500` means the position is saved every 500 records. Lower values give finer resume granularity at the cost of more I/O. For most file sources, 500–1000 is a reasonable default. If your records are large and writes are slow, go higher.
 
+## Sinks that buffer
+
+Some sinks accept a record into memory and store it later. While such a sink
+reports unflushed records, the runtime holds the checkpoint (and source or
+dedup acknowledgements) and saves it after the flush. A crash therefore replays
+buffered records instead of skipping them.
+
+In practice the checkpoint moves at the slower of `checkpoint_every` and the
+sink's own buffer size. For finer resume points, lower the sink's `flush_every`.
+`ParquetSink` output is unreadable until the file is closed, so its checkpoint
+is saved only when the run ends.
+
+If a buffered flush fails, the run fails and the checkpoint stays where it was.
+Records already accepted into the buffer are replayed by the next run; they are
+not routed to the DLQ.
+
+Custom and plugin sinks that buffer must implement `has_pending_writes()`. See
+[Custom Sink](../sink/custom.md#sinks-that-buffer).
+
+## Resuming into a file sink
+
+A resumed source does not read earlier records again, so the sink must keep
+what it already wrote. Use `append=True` with `JsonLinesSink` and `CsvSink`:
+
+```python
+JsonLinesSink("output/records.jsonl", append=True)
+```
+
+With the default `append=False`, or with `ParquetSink`, resuming onto a
+non-empty output file raises `ResumeOverwriteError` before the file is opened.
+Either write each run to a new path, or reset the checkpoint to rebuild the
+output from the beginning.
+
 ## File source identity
 
 Built-in `CsvSource`, `JsonLinesSource`, and `ParquetSource` bind every new

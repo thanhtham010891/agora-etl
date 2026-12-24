@@ -171,7 +171,7 @@ def sink_delivery_capability(sink: object) -> SinkDeliveryCapability:
     return capability
 
 
-def _writer_sinks(writer: Writer[object]) -> tuple[object, ...]:
+def writer_sinks(writer: Writer[object]) -> tuple[object, ...]:
     """Find concrete sinks behind standard fan-out and router writers."""
     sinks = getattr(writer, "_sinks", None)
     if sinks is not None:
@@ -282,7 +282,7 @@ def build_delivery_capability(
     policy = config.delivery_policy or DeliveryPolicy()
     checkpointing_enabled = config.checkpoint is not None and is_checkpoint_capable(source)
     identity_supported = isinstance(source, CheckpointIdentityProvider)
-    sinks = tuple(sink_delivery_capability(sink) for sink in _writer_sinks(writer))
+    sinks = tuple(sink_delivery_capability(sink) for sink in writer_sinks(writer))
 
     risk_flags: list[str] = []
     if not checkpointing_enabled:

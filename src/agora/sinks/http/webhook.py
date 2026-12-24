@@ -28,16 +28,21 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
-from urllib.parse import SplitResult, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 import logstruct
 
 from agora.core.data_plane import DataPlane
 from agora.core.sink import BaseSink, SinkCapabilities
+from agora.sinks._buffering import buffer_records
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from agora.core.writer import WriteResult
 
 try:
     import httpx
@@ -98,7 +103,9 @@ class WebhookSink(BaseSink[T], Generic[T]):
         self._timeout = timeout
         self._batch_mode = batch_mode
         self._flush_every = flush_every
-        self._buffer: list[T] = []
+        self._log_filter = _HttpxUrlFilter(url)
+        # Checked payloads, so one bad record can never block the rest.
+        self._buffer: list[Any] = []
         self._client: httpx.AsyncClient | None = None
 
     # ------------------------------------------------------------------ #
@@ -138,35 +145,74 @@ class WebhookSink(BaseSink[T], Generic[T]):
     # Write                                                                #
     # ------------------------------------------------------------------ #
 
+    def has_pending_writes(self) -> bool:
+        return bool(self._buffer)
+
     async def write(self, record: T) -> None:
         if self._batch_mode:
-            self._buffer.append(record)
+            self._buffer.append(self._build_payload(record))
             if len(self._buffer) >= self._flush_every:
                 await self.flush()
         else:
             payload = self._payload_fn(record)
             await self._post_with_retry(payload)
 
-    async def write_batch(self, records: list[T]) -> None:
+    async def write_batch(self, records: list[T]) -> None | list[WriteResult]:
         if self._batch_mode:
-            self._buffer.extend(records)
+            results = buffer_records(records, self._build_payload, self._buffer)
             if len(self._buffer) >= self._flush_every:
                 await self.flush()
-        else:
-            for record in records:
-                await self.write(record)
+            return results
+        for record in records:
+            await self.write(record)
+        return None
+
+    def _build_payload(self, record: T) -> Any:
+        """Build one payload, raising here so the error stays on that record."""
+        payload = self._payload_fn(record)
+        # Encode as httpx will at flush time, to surface unserializable values.
+        httpx.Request("POST", "http://localhost", json=payload)
+        return payload
 
     async def flush(self) -> None:
         if not self._buffer:
             return
-        batch = list(self._buffer)
-        payloads = [self._payload_fn(r) for r in batch]
+        payloads = list(self._buffer)
         await self._post_with_retry(payloads)
-        del self._buffer[: len(batch)]
+        del self._buffer[: len(payloads)]
 
     # ------------------------------------------------------------------ #
     # Internal                                                             #
     # ------------------------------------------------------------------ #
+
+    async def _post_once(self, payload: Any) -> None:
+        """POST once, raising only errors that do not reveal the webhook URL.
+
+        httpx puts the full URL in its messages, and webhook URLs often carry a
+        token. The safe error is raised outside the ``except`` block so the
+        original is not attached to it and printed with the traceback.
+        """
+        assert self._client is not None
+        safe_error: httpx.HTTPError
+        httpx_logger = logging.getLogger("httpx")
+        httpx_logger.addFilter(self._log_filter)
+        try:
+            resp = await self._client.post(self._url, json=payload)
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            safe_error = httpx.HTTPStatusError(
+                f"HTTP {exc.response.status_code} from webhook {self._safe_url}",
+                request=exc.request,
+                response=exc.response,
+            )
+        except httpx.RequestError as exc:
+            safe_error = type(exc)(_redact_message(str(exc), self._url, self._safe_url))
+        else:
+            logger.debug("webhook_sink_posted", url=self._safe_url, status=resp.status_code)
+            return
+        finally:
+            httpx_logger.removeFilter(self._log_filter)
+        raise safe_error
 
     async def _post_with_retry(self, payload: Any) -> None:
         if self._client is None:
@@ -179,13 +225,7 @@ class WebhookSink(BaseSink[T], Generic[T]):
         max_attempts = self._max_retries + 1
         for attempt in range(1, max_attempts + 1):
             try:
-                resp = await self._client.post(self._url, json=payload)
-                resp.raise_for_status()
-                logger.debug(
-                    "webhook_sink_posted",
-                    url=self._safe_url,
-                    status=resp.status_code,
-                )
+                await self._post_once(payload)
                 return
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
@@ -203,7 +243,7 @@ class WebhookSink(BaseSink[T], Generic[T]):
                     )
                     await asyncio.sleep(wait)
                 else:
-                    logger.exception(
+                    logger.error(  # noqa: TRY400 - the raised error is reported by the runtime
                         "webhook_sink_error",
                         url=self._safe_url,
                         status=status,
@@ -226,6 +266,24 @@ class WebhookSink(BaseSink[T], Generic[T]):
         ) from last_exc
 
 
+class _HttpxUrlFilter(logging.Filter):
+    """Redact the webhook URL in httpx's own INFO line for each request."""
+
+    def __init__(self, url: str) -> None:
+        super().__init__()
+        self._host = httpx.URL(url).host
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                _redact_url(str(arg))
+                if isinstance(arg, httpx.URL) and arg.host == self._host
+                else arg
+                for arg in record.args
+            )
+        return True
+
+
 def _default_payload(record: Any) -> Any:
     if hasattr(record, "model_dump"):
         return record.model_dump()
@@ -235,24 +293,30 @@ def _default_payload(record: Any) -> Any:
 
 
 def _redact_url(url: str) -> str:
+    """Keep only scheme and host: webhook tokens live in the path or query."""
     try:
         parsed = urlsplit(url)
+        port = parsed.port
     except ValueError:
         return "<invalid-url>"
 
     host = parsed.hostname or ""
-    if parsed.port is not None:
-        host = f"{host}:{parsed.port}"
+    if port is not None:
+        host = f"{host}:{port}"
     if parsed.username or parsed.password:
         host = f"<redacted>@{host}"
+    has_detail = parsed.path not in {"", "/"} or bool(parsed.query)
+    return f"{parsed.scheme}://{host}{'/<redacted>' if has_detail else ''}"
 
-    query = "<redacted>" if parsed.query else ""
-    return urlunsplit(
-        SplitResult(
-            scheme=parsed.scheme,
-            netloc=host,
-            path=parsed.path,
-            query=query,
-            fragment="",
-        )
-    )
+
+def _redact_message(message: str, url: str, safe_url: str) -> str:
+    """Remove URLs, and any bare path or query of *url*, from an error message."""
+    message = re.sub(r"https?://[^\s'\"]+", safe_url, message.replace(url, safe_url))
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return message
+    for part in (parsed.path, parsed.query):
+        if len(part) > 1:
+            message = message.replace(part, "<redacted>")
+    return message

@@ -21,6 +21,7 @@ Exception tree::
     │   └── PluginValidationError
     ├── RegistryError
     ├── PipelineError
+    │   └── ResumeOverwriteError
     └── ConfigError
 """
 
@@ -162,6 +163,10 @@ class PipelineError(AgoraError):
         if not parts:
             return base
         return f"{base} [{', '.join(parts)}]"
+
+
+class ResumeOverwriteError(PipelineError):
+    """Raised when resuming a checkpoint would erase earlier sink output."""
 
 
 # ======================================================================

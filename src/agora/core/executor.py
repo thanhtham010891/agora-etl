@@ -70,6 +70,7 @@ class PipelineExecutor:
         self,
         state: PipelineRunState,
         execution: ExecutionCoordinator,
+        coordinator: DeliveryEngine,
         *,
         source: BaseSource[Any],
     ) -> None:
@@ -92,6 +93,11 @@ class PipelineExecutor:
         except BaseException as exc:
             stream_error = exc
         finally:
+            try:
+                await coordinator.settle_deferred_commits(state.ctx, checkpoint_state)
+            except Exception as exc:
+                if stream_error is None:
+                    stream_error = exc
             if source_opened:
                 try:
                     await source.close()
@@ -136,7 +142,8 @@ class PipelineExecutor:
                 checkpoint=exc.checkpoint,
                 source=exc.source or self._spec.source.source_name,
             )
-            if routed and exc.on_handled is not None:
+            # Acknowledging past records the sink failed to flush would lose them.
+            if routed and exc.on_handled is not None and not coordinator.has_deferred_commits:
                 await exc.on_handled()
             return
 
@@ -226,7 +233,7 @@ class PipelineExecutor:
                         self._report_live_metrics(state, execution, live_metrics_stop),
                         name=f"{spec.pipeline_id}-live-metrics",
                     )
-                await self._run_stream(state, execution, source=spec.source)
+                await self._run_stream(state, execution, coordinator, source=spec.source)
             except asyncio.CancelledError as exc:
                 state.ctx.log.info("pipeline_cancelled")
                 state.interrupted = True

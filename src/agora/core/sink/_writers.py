@@ -12,6 +12,7 @@ from agora.core.sink._support import (
     SinkCapabilities,
     bind_context_if_supported,
     sink_capabilities,
+    sink_has_pending_writes,
 )
 from agora.core.writer import WriteResult
 
@@ -479,6 +480,9 @@ class SinkFanOut(Generic[T]):
                         if error is not None:
                             raise error
 
+    def has_pending_writes(self) -> bool:
+        return any(sink_has_pending_writes(sink) for sink in self._sinks)
+
     async def flush(self) -> None:
         if not self._concurrent_writes:
             for sink in self._sinks:
@@ -649,6 +653,9 @@ class SinkRouter(Generic[T]):
             WriteResult(written=written_flags[index], errors=errors_by_record[index])
             for index in range(len(records))
         ]
+
+    def has_pending_writes(self) -> bool:
+        return any(sink_has_pending_writes(sink) for sink in self._unique_sinks())
 
     async def flush(self) -> None:
         for sink in self._unique_sinks():

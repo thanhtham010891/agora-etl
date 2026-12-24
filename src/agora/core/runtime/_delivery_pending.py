@@ -74,7 +74,7 @@ async def run_pending_write_owner(
             if stop.is_set() and not state.pending_writes:
                 return
 
-            if len(state.pending_writes) >= batch_size:
+            if state.pending_writes_full(batch_size):
                 await flush_once(state)
                 flushed.set()
                 continue
@@ -115,7 +115,7 @@ async def wait_for_pending_write_capacity(
     flushed = state.pending_write_flushed
     assert flushed is not None
 
-    while len(state.pending_writes) >= writer_batch_size:
+    while state.pending_writes_full(writer_batch_size):
         if state.pending_write_error is not None:
             raise state.pending_write_error
         await flushed.wait()

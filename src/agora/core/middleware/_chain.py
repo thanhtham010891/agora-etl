@@ -179,15 +179,22 @@ class MiddlewareChain(Generic[T, U]):
         ctx: PipelineContext,
     ) -> BatchProcessResult:
         """Run an Arrow-native batch through a slice of the middleware chain."""
-        from agora.core.batch import ArrowBatchMiddleware, BatchFailure, BatchProcessResult
+        from agora.core.batch import (
+            ArrowBatchMiddleware,
+            BatchFailure,
+            BatchProcessResult,
+            RowCountChange,
+        )
 
         current = batch
+        changes: list[RowCountChange] = []
         for middleware in self._middlewares[start:stop]:
             if not isinstance(middleware, ArrowBatchMiddleware):
                 continue
             t0 = time.monotonic()
             m_metrics = ctx.metrics.middleware(middleware.name)
             m_metrics.records_in += len(current)
+            before = current
             try:
                 with ctx.trace_span(
                     "middleware.process_arrow_batch",
@@ -217,8 +224,10 @@ class MiddlewareChain(Generic[T, U]):
             m_metrics.records_out += len(current)
             if len(current) == 0:
                 break
+            if len(current) != len(before):
+                changes.append(RowCountChange(middleware, before, current))
 
-        return BatchProcessResult(results=[current])
+        return BatchProcessResult(results=[current], row_count_changes=tuple(changes))
 
     async def process_batch(
         self,

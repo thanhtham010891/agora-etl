@@ -13,7 +13,7 @@ pipeline record.
 
 ## Characteristics
 
-- prefers `orjson` when the file extra is installed
+- parses with Python's standard `json`; `NaN` and `Infinity` are rejected as invalid
 - supports checkpointing by line number
 - can emit ordinary records or Python `list` batches
 - easy fit for row-oriented middleware chains

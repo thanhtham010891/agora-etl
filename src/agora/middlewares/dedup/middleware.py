@@ -66,6 +66,10 @@ class DedupMiddleware(Middleware[T, T], Generic[T]):
     falls back to exact store-only matching. For large-scale fuzzy dedup,
     use a vector store plugin instead.
 
+    Near matches are only found among keys seen by this process. After a
+    restart, a persistent store still catches exact repeats, but not keys that
+    are merely similar to ones from an earlier run.
+
     Parameters
     ----------
     key:
@@ -173,6 +177,16 @@ class DedupMiddleware(Middleware[T, T], Generic[T]):
                 except Exception as exc:
                     return self._handle_store_failure(record, ctx, key, exc)
                 return record
+
+            # The in-memory list starts empty after a restart, so ask the store
+            # about exact repeats before comparing for near matches.
+            try:
+                already_seen = key in self._pending_keys or await self._store.exists(key)
+            except Exception as exc:
+                return self._handle_store_failure(record, ctx, key, exc)
+            if already_seen:
+                ctx.log.debug("dedup_exact_skip", key=key, middleware=self.name)
+                return None
 
             for seen in [*self._seen_keys, *self._pending_fuzzy_keys]:
                 if self._strategy.is_duplicate(key, seen):

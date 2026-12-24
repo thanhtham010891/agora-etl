@@ -108,6 +108,27 @@ In `0.4.0`, Agora no longer infers sink planes from legacy bool flags. Declare
 `accepted_data_planes` and `native_data_planes` explicitly, and prefer
 `sink_data_plane_spec(sink)` in tests.
 
+## Sinks that buffer
+
+When `write()` returns, the runtime treats the record as stored and may save a
+checkpoint past it. If your sink keeps records in memory until `flush()`, say so:
+
+```python
+class MyBufferedSink(BaseSink[dict]):
+    def has_pending_writes(self) -> bool:
+        return bool(self._buffer)
+```
+
+Without this method, a crash loses the buffered records and the next run skips
+them.
+
+A sink that replaces existing output when opened should also override
+`output_replaced_on_open()` to return a description of that output, such as its
+path. The runtime then refuses to resume a checkpoint into it.
+
+`write_batch()` may return one `WriteResult` per record to report individual
+failures. Returning `None` means every record was accepted.
+
 ## Practical advice
 
 - make writes idempotent if retries are possible

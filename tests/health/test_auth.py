@@ -257,3 +257,17 @@ async def test_503_idle_when_auth_disabled_ready() -> None:
     assert "503" in _status_line(response), (
         f"Expected 503 idle readiness for /ready when auth disabled, got: {_status_line(response)!r}"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "sent", "expected"),
+    [("secret", "sécret", "401"), ("bí-mật", "wrong", "401"), ("bí-mật", "bí-mật", "200")],
+)
+async def test_non_ascii_tokens_get_a_response(configured: str, sent: str, expected: str) -> None:
+    """compare_digest() rejects non-ASCII strings, which used to drop the connection."""
+    response = await _send_request(
+        f"GET /health HTTP/1.1\r\nAuthorization: Bearer {sent}\r\n\r\n".encode(),
+        auth_token=configured,
+    )
+    assert expected in _status_line(response)

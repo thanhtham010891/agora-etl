@@ -29,10 +29,17 @@ class SourceRecord:
 
 @dataclass(slots=True)
 class PendingWrite:
+    """One queued outcome waiting for the next ordered batch commit.
+
+    ``dropped`` marks a record that never reaches the sink. It is queued only so
+    its checkpoint and hook cannot commit ahead of earlier unwritten records.
+    """
+
     processed: Any
     raw: Any
     checkpoint: Any = None
     on_success: Callable[[], Awaitable[None]] | None = None
+    dropped: bool = False
 
 
 @dataclass(slots=True)
@@ -93,6 +100,8 @@ class RunState:
     ctx: PipelineContext
     checkpoint_state: CheckpointState
     pending_writes: list[PendingWrite]
+    pending_drop_count: int = 0
+    pending_write_in_flight: bool = False
     processed_count: int = 0
     pending_write_batch_size: int = 1
     pending_write_flush_interval_s: float | None = None
@@ -102,3 +111,15 @@ class RunState:
     pending_write_owner_task: asyncio.Task[None] | None = None
     pending_write_error: BaseException | None = None
     pending_write_uses_owner: bool | None = None
+
+    def pending_writes_full(self, batch_size: int) -> bool:
+        """Return whether the queue must flush.
+
+        Drops do not shrink sink batches, but they are capped on their own so a
+        highly selective filter cannot grow the queue without bound.
+        """
+        queued = len(self.pending_writes)
+        if queued < batch_size:
+            return False
+        drops = self.pending_drop_count
+        return max(queued - drops, drops) >= batch_size

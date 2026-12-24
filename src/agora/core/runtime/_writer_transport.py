@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from agora.core.fencing import assert_run_fence_active
+from agora.core.sink._support import sink_has_pending_writes
 
 if TYPE_CHECKING:
     from agora.core.context import PipelineContext
@@ -22,6 +23,11 @@ class WriterTransport:
     """
 
     writer: Writer[Any]
+    _closed: bool = False
+
+    def has_pending_writes(self) -> bool:
+        """Whether accepted records still live only in a sink's memory."""
+        return not self._closed and sink_has_pending_writes(self.writer)
 
     async def write_one(
         self,
@@ -84,12 +90,17 @@ class WriterTransport:
         )
 
     async def flush(self, ctx: PipelineContext | None = None) -> None:
+        if self._closed:
+            return
         if ctx is not None:
             await assert_run_fence_active(ctx)
         await self.writer.flush()
 
     async def close(self) -> None:
+        if self._closed:
+            return
         await self.writer.close()
+        self._closed = True
 
     async def open(self) -> None:
         await self.writer.open()

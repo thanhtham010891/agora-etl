@@ -103,7 +103,7 @@ async def run_once(args: argparse.Namespace, *, measure_memory: bool) -> dict[st
 
     return {
         "elapsed_s": elapsed_s,
-        "peak_traced_memory_bytes": peak_memory_bytes,
+        **({"peak_traced_memory_bytes": peak_memory_bytes} if measure_memory else {}),
         "records_consumed": summary.records_consumed,
         "records_written": sink.records_written,
         "checksum": sink.checksum,
@@ -119,7 +119,9 @@ async def benchmark(args: argparse.Namespace) -> dict[str, Any]:
     for _ in range(args.warmup_runs):
         await run_once(args, measure_memory=False)
 
-    results = [await run_once(args, measure_memory=True) for _ in range(args.runs)]
+    results = [await run_once(args, measure_memory=False) for _ in range(args.runs)]
+    # tracemalloc slows every allocation, so memory gets its own untimed run.
+    memory_result = await run_once(args, measure_memory=True)
     elapsed_values = [float(result["elapsed_s"]) for result in results]
     median_elapsed_s = statistics.median(elapsed_values)
     logical_payload_bytes = args.records * args.payload_bytes
@@ -150,9 +152,7 @@ async def benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "records_per_s": args.records / median_elapsed_s,
             "logical_payload_mib_per_s": logical_payload_bytes / median_elapsed_s / (1024**2),
         },
-        "peak_traced_memory_bytes": max(
-            int(result["peak_traced_memory_bytes"]) for result in results
-        ),
+        "peak_traced_memory_bytes": int(memory_result["peak_traced_memory_bytes"]),
         "checksums": [int(result["checksum"]) for result in results],
         "runs": results,
     }

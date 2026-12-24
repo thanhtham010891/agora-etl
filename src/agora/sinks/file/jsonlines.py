@@ -3,7 +3,7 @@ agora/sinks/file/jsonlines.py
 =============================
 ``JsonLinesSink`` — write records as newline-delimited JSON.
 
-Prefers ``orjson`` when available and falls back to stdlib ``json``.
+Encodes with the standard library through ``agora.core._json_lines``.
 Buffered async disk I/O via ``asyncio.to_thread()``.
 """
 
@@ -12,19 +12,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from pathlib import Path
-
-try:
-    import orjson as _json_lib
-
-    _ORJSON = True
-except ImportError:
-    import json as _json_lib  # type: ignore[no-redef]
-
-    _ORJSON = False
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import logstruct
 
+from agora.core import _json_lines
 from agora.core.acceleration import (
     AccelerationCapability,
     acceleration_supports,
@@ -32,11 +24,14 @@ from agora.core.acceleration import (
 )
 from agora.core.data_plane import DataPlane
 from agora.core.sink import BaseSink
+from agora.sinks._buffering import buffer_records
+from agora.sinks.file._output import existing_output
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from agora.core.context import PipelineContext
+    from agora.core.writer import WriteResult
 
 T = TypeVar("T")
 logger = logstruct.getLogger(__name__)
@@ -51,11 +46,6 @@ def _default_serializer(record: Any) -> Any:
     return record
 
 
-def _stringify_unknown(value: Any) -> str:
-    """Preserve the historical ``default=str`` contract for unknown values."""
-    return str(value)
-
-
 class JsonLinesSink(BaseSink[T], Generic[T]):
     """Write records as newline-delimited JSON (JSONL).
 
@@ -68,7 +58,8 @@ class JsonLinesSink(BaseSink[T], Generic[T]):
         object.  Defaults to ``model_dump()`` / ``__dict__`` / identity.
     append:
         If ``True``, append to an existing file.  Default: ``False``
-        (overwrite on first flush).
+        (overwrite on open).  Use ``True`` with checkpointing: resuming over
+        existing output is refused otherwise.
     flush_every:
         Buffer size before an automatic flush (default: 100).
     encoding:
@@ -96,7 +87,8 @@ class JsonLinesSink(BaseSink[T], Generic[T]):
         self._initial_mode = "a" if append else "w"
         self._flush_every = flush_every
         self._encoding = encoding
-        self._buffer: list[T] = []
+        # Encoded lines, so one unserializable record can never block the rest.
+        self._buffer: list[bytes] = []
         self._file: Any = None
         self._binary_file = False
         self._has_written = False
@@ -110,15 +102,31 @@ class JsonLinesSink(BaseSink[T], Generic[T]):
     async def open(self) -> None:
         self._file = await asyncio.to_thread(self._open_file)
 
+    def has_pending_writes(self) -> bool:
+        return bool(self._buffer)
+
+    def output_replaced_on_open(self) -> str | None:
+        if self._initial_mode == "a" or self._has_written:
+            return None
+        return existing_output(self._path)
+
     async def write(self, record: T) -> None:
-        self._buffer.append(record)
+        self._buffer.append(self._encode_record(record))
         if len(self._buffer) >= self._flush_every:
             await self.flush()
 
-    async def write_batch(self, records: list[T]) -> None:
-        self._buffer.extend(records)
+    async def write_batch(self, records: list[T]) -> None | list[WriteResult]:
+        results = buffer_records(records, self._encode_record, self._buffer)
         if len(self._buffer) >= self._flush_every:
             await self.flush()
+        return results
+
+    def _encode_record(self, record: T) -> bytes:
+        """Serialize one record, raising here so the error stays on that record."""
+        line = _json_lines.dumps(self._serializer(record))
+        if not self._utf8_binary_fast_path_enabled():
+            line.decode("utf-8").encode(self._encoding)
+        return line
 
     async def flush(self) -> None:
         if not self._buffer:
@@ -193,37 +201,9 @@ class JsonLinesSink(BaseSink[T], Generic[T]):
             return False
         return True
 
-    def _write_rows(self, rows: list[T]) -> None:
-        # Batch all rows into a single string — one write syscall per flush
-        if _ORJSON:
-            serializer = self._serializer
-            json_dumps = _json_lib.dumps
-            chunk = (
-                b"\n".join(
-                    json_dumps(
-                        serializer(row),
-                        option=_json_lib.OPT_NON_STR_KEYS,
-                        default=_stringify_unknown,
-                    )
-                    for row in rows
-                )
-                + b"\n"
-            )
-            self._write_chunk(chunk)
-        else:
-            serializer = self._serializer
-            json_dumps = _json_lib.dumps
-            chunk_str = (
-                "\n".join(
-                    json_dumps(serializer(row), ensure_ascii=False, default=str)  # type: ignore[call-arg, misc]
-                    for row in rows
-                )
-                + "\n"
-            )
-            if self._binary_file:
-                self._file.write(chunk_str.encode(self._encoding))
-            else:
-                self._file.write(chunk_str)
+    def _write_rows(self, lines: list[bytes]) -> None:
+        # Join all lines first — one write syscall per flush
+        self._write_chunk(b"\n".join(lines) + b"\n")
         self._file.flush()
         self._has_written = True
 
@@ -250,29 +230,7 @@ class JsonLinesSink(BaseSink[T], Generic[T]):
         logger.debug("jsonl_sink_arrow_flush", path=str(self._path), count=len(rows), native=False)
 
     def _write_arrow_rows(self, rows: list[dict[str, Any]]) -> None:
-        if _ORJSON:
-            json_dumps = _json_lib.dumps
-            chunk = (
-                b"\n".join(
-                    json_dumps(row, option=_json_lib.OPT_NON_STR_KEYS, default=_stringify_unknown)
-                    for row in rows
-                )
-                + b"\n"
-            )
-            self._write_chunk(chunk)
-        else:
-            json_dumps = _json_lib.dumps
-            chunk_str = (
-                "\n".join(
-                    json_dumps(row, ensure_ascii=False, default=str)  # type: ignore[call-arg, misc]
-                    for row in rows
-                )
-                + "\n"
-            )
-            if self._binary_file:
-                self._file.write(chunk_str.encode(self._encoding))
-            else:
-                self._file.write(chunk_str)
+        self._write_chunk(b"\n".join(_json_lines.dumps(row) for row in rows) + b"\n")
         self._file.flush()
         self._has_written = True
 

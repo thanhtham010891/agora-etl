@@ -47,7 +47,6 @@ rs = [
 ]
 file = [
     "pyarrow>=18.0,<25",
-    "orjson>=3.11,<4",
 ]
 docs = [
     "mkdocs>=1.6,<2",

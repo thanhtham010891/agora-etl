@@ -206,8 +206,9 @@ class HealthServer:
             return True
         for line in raw_request.split(b"\r\n"):
             if line.lower().startswith(b"authorization:"):
-                value = line.split(b":", 1)[1].strip().decode("ascii", errors="replace")
-                expected = f"Bearer {self._auth_token}"
+                # Compare bytes: compare_digest() rejects non-ASCII strings.
+                value = line.split(b":", 1)[1].strip()
+                expected = f"Bearer {self._auth_token}".encode()
                 return hmac.compare_digest(value, expected)
         return False
 

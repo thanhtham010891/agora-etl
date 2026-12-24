@@ -184,7 +184,8 @@ async def test_webhook_zero_retries_still_attempts_once() -> None:
 def test_webhook_redacts_secret_bearing_url_for_diagnostics() -> None:
     safe = _redact_url("https://user:secret@example.com/hook?token=abc#fragment")
 
-    assert safe == "https://<redacted>@example.com/hook?<redacted>"
+    assert safe == "https://<redacted>@example.com/<redacted>"
+    assert "hook" not in safe
     assert "secret" not in safe
     assert "token=abc" not in safe
     assert "fragment" not in safe
@@ -208,3 +209,54 @@ async def test_webhook_payload_fn_called() -> None:
 
     call_args = mock_client.post.call_args
     assert call_args[1]["json"] == {"transformed": 10}
+
+
+@pytest.mark.parametrize("failure", ["status", "retried_status", "request"])
+async def test_webhook_errors_never_reveal_the_url(
+    failure: str, caplog: pytest.LogCaptureFixture, tmp_path
+) -> None:
+    """Tokens in the path or query stay out of logs, tracebacks and the DLQ."""
+    import logging
+    import sqlite3
+    import traceback
+
+    import httpx
+
+    from agora import DeliveryConfig, IterableSource, Pipeline
+    from agora.core.dlq import SQLiteDLQSink
+
+    url = "https://hooks.example.com/services/PATHSECRET?key=QUERYSECRET"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if failure == "request":
+            raise httpx.ConnectError(f"cannot reach {request.url}")
+        return httpx.Response(404 if failure == "status" else 503)
+
+    sink = WebhookSink(url, max_retries=0)
+
+    async def _open() -> None:
+        sink._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))  # type: ignore[attr-defined]
+
+    sink.open = _open  # type: ignore[method-assign]
+    caplog.set_level(logging.DEBUG)
+
+    await sink.open()
+    with pytest.raises((httpx.HTTPStatusError, RuntimeError)) as caught:
+        await sink.write({"id": 1})
+    await sink.close()
+    output = "".join(traceback.format_exception(caught.value))
+
+    dlq_path = tmp_path / "dlq.db"
+    config = DeliveryConfig(dlq=SQLiteDLQSink(dlq_path))
+    await Pipeline(IterableSource([{"id": 1}])).build(sink, config=config).run()
+    rows = sqlite3.connect(dlq_path).execute("SELECT * FROM dlq_records").fetchall()
+    assert len(rows) == 1
+
+    output += str(rows) + "".join(
+        str(record.__dict__) + caplog.handler.format(record) for record in caplog.records
+    )
+    assert "hooks.example.com" in output
+    if failure != "request":
+        assert "HTTP Request: POST" in caplog.text
+    assert "PATHSECRET" not in output
+    assert "QUERYSECRET" not in output

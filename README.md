@@ -42,7 +42,7 @@ pip install agora-etl
 Optional core extras:
 
 ```bash
-pip install "agora-etl[file]"       # pyarrow + faster JSONL/file paths
+pip install "agora-etl[file]"       # pyarrow: Parquet and Arrow file paths
 pip install "agora-etl[rs]"         # optional Rust acceleration boundary
 pip install "agora-etl[benchmark]"  # local benchmarking helpers
 ```

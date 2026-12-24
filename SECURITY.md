@@ -99,7 +99,7 @@ controls in production deployments.
 ## Dependency Security
 
 The core package depends on libraries such as `pydantic`, `pydantic-settings`,
-`logstruct`, `rich`, `httpx`, and optional extras such as `pyarrow`, `orjson`,
+`logstruct`, `rich`, `httpx`, and optional extras such as `pyarrow`,
 `uvloop`, `pyinstrument`, and `agora-etl-rs`.
 
 Security updates in those dependencies should be evaluated against the current

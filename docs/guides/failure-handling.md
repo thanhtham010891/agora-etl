@@ -215,6 +215,13 @@ asyncio.run(replay())
 
 `SQLiteDLQSource` only yields records where `attempt < max_attempts` (or all records when `max_attempts` is `None`). Records that have hit their retry ceiling are skipped automatically.
 
+In the Arrow lane, a sink failure rejects the whole batch. If the middlewares
+before the sink changed the number of rows, the DLQ still pairs each row with its
+original record when `ArrowFilterMiddleware` did the filtering. When any other
+stage changes the row count the original is unknown, so only the processed record
+is stored: `replay_payload("pipeline")` raises, and `replay_payload("sink")` works.
+Stages that keep the row count must also keep the row order.
+
 ### agora dlq replay (CLI)
 
 If you're running pipelines via the agora runner, the CLI provides a shortcut:
