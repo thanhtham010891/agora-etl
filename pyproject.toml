@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agora-etl"
-version = "0.4.6"
+version = "0.4.7"
 description = "Agora — async-first ETL framework for Python."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -47,7 +47,6 @@ rs = [
 ]
 file = [
     "pyarrow>=18.0,<25",
-    "orjson>=3.11,<4",
 ]
 docs = [
     "mkdocs>=1.6,<2",

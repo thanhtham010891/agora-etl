@@ -13,7 +13,10 @@ _Use this when: the output must stay in a plain CSV format that other people or 
 ## Characteristics
 
 - explicit field ordering through `fieldnames`
-- buffered flushes
+- buffered flushes; checkpoints wait for the flush
+- a record that cannot be rendered fails alone and can go to the DLQ
+- overwrites the file by default; use `append=True` with
+  [checkpointing](../guides/checkpointing.md#resuming-into-a-file-sink)
 - keeps a file handle open across the sink lifecycle
 - supports `write_arrow_batch()` for Arrow-lane pipelines
 - can downgrade from Arrow-native CSV writing to Python-row writing when the

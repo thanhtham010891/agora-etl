@@ -112,6 +112,9 @@ This remains true in:
 Buffered execution may process work concurrently internally, but later source
 positions do not commit ahead of earlier ones.
 
+Dropped and DLQ-routed records follow the same rule: their checkpoint waits for
+earlier records that are still queued for a batch write.
+
 ### Lane changes do not weaken correctness guarantees
 
 Batch and Arrow paths may change how data is grouped or represented in memory,

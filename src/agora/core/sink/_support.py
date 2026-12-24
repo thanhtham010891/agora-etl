@@ -51,6 +51,16 @@ def bind_context_if_supported(target: object, ctx: Any) -> None:
         bind_context(ctx)
 
 
+def sink_has_pending_writes(target: object) -> bool:
+    """Return whether a sink/writer holds accepted records only in memory.
+
+    Targets that do not implement ``has_pending_writes()`` are treated as
+    durable once ``write()`` returns, which is the documented sink contract.
+    """
+    has_pending = getattr(target, "has_pending_writes", None)
+    return callable(has_pending) and has_pending() is True
+
+
 def _has_batch_write_method(target: object) -> bool:
     return callable(getattr(target, "write_batch", None))
 

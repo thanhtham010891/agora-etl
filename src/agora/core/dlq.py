@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 from agora.core.sink import BaseSink
 from agora.core.source import BaseSource
 
+# Key in ``DLQRecord.details``: only the processed record could be stored.
+ORIGINAL_UNAVAILABLE = "original_record_unavailable"
+
 
 @dataclass(frozen=True, slots=True)
 class DLQRecord:
@@ -53,6 +56,12 @@ class DLQRecord:
     def replay_payload(self, mode: str = "pipeline") -> Any:
         """Return the best payload to replay for the requested mode."""
         if mode == "pipeline":
+            if isinstance(self.details, dict) and self.details.get(ORIGINAL_UNAVAILABLE):
+                raise ValueError(
+                    "The original record is unknown because a middleware changed the row "
+                    "count of its Arrow batch. Replaying the processed record through the "
+                    "pipeline would transform it twice; use sink mode instead."
+                )
             if self.original_record is not None:
                 return self.original_record
             if self.record is not None:

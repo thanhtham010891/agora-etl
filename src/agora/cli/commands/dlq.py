@@ -186,7 +186,12 @@ async def _run_dlq_command(args: argparse.Namespace) -> int:
                     "sink mode only supports sink_write records"
                 )
                 continue
-            replay_payload = record.replay_payload(mode=replay_mode)
+            try:
+                replay_payload = record.replay_payload(mode=replay_mode)
+            except ValueError as exc:
+                failed += 1
+                console.warn(f"Replay skipped for {record.pipeline_id}/{record.stage}: {exc}")
+                continue
             if replay_payload is None:
                 failed += 1
                 console.warn(

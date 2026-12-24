@@ -178,7 +178,8 @@ The shutdown order is different from startup, and that is intentional.
 
 On a clean run:
 
-1. the source context exits, so `source.close()` runs
+1. the source context exits, so `source.close()` runs; if a buffering sink still
+   holds records, it is flushed and their checkpoint is saved just before this
 2. middlewares stop in reverse order
 3. DLQ flushes and closes
 4. writer flushes and closes

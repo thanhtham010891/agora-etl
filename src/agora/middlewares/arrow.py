@@ -92,5 +92,12 @@ class ArrowFilterMiddleware(ArrowBatchMiddleware):
                 "ArrowFilterMiddleware requires pyarrow. Install via: pip install 'agora-etl[file]'"
             ) from exc
         del ctx
-        mask = self._predicate(batch)
-        return batch.filter(mask)
+        return batch.filter(self.row_mask(batch))
+
+    def row_mask(self, batch: Any) -> Any:
+        """Return the keep-mask for *batch*.
+
+        The runtime calls this again after a sink failure to pair each surviving
+        row with its original record in the DLQ.
+        """
+        return self._predicate(batch)

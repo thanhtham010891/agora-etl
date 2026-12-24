@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
-from agora.core.batch import is_arrow_native_sink
+from agora.core.batch import RowCountChange, is_arrow_native_sink, trace_source_rows
+from agora.core.dlq import ORIGINAL_UNAVAILABLE
 from agora.core.runtime._delivery import (
     CheckpointState,
     RecordDeliveryError,
@@ -147,7 +148,8 @@ class BatchLaneStrategy:
                 hot.flush(metrics)
         except Exception as exc:
             metrics.records_errored += batch_size
-            routed = True
+            # Without a DLQ nothing was routed, so FAIL_CLOSED must stop the run.
+            routed = c.delivery.dlq_sink is not None
             if c.delivery.dlq_sink is not None:
                 raw_rows = await asyncio.to_thread(batch.to_pylist)
                 for raw_record in raw_rows:
@@ -214,7 +216,8 @@ class BatchLaneStrategy:
 
         if batch_result.failure is not None:
             metrics.records_errored += batch_size
-            routed = True
+            # Without a DLQ nothing was routed, so FAIL_CLOSED must stop the run.
+            routed = c.delivery.dlq_sink is not None
             if c.delivery.dlq_sink is not None:
                 for raw_record in await _raw_rows():
                     ok = await c.delivery.write_to_dlq(
@@ -267,18 +270,24 @@ class BatchLaneStrategy:
                 hot.flush(metrics)
         except Exception as exc:
             metrics.records_errored += written_size
-            routed = True
+            # Without a DLQ nothing was routed, so FAIL_CLOSED must stop the run.
+            routed = c.delivery.dlq_sink is not None
             if c.delivery.dlq_sink is not None:
                 raw_rows = await _raw_rows()
                 processed_rows = await _processed_rows(out_batch)
-                for raw_record, processed_record in zip(raw_rows, processed_rows, strict=True):
+                source_rows = trace_source_rows(batch_result.row_count_changes, written_size)
+                if source_rows is not None and any(row >= len(raw_rows) for row in source_rows):
+                    source_rows = None
+                for index, processed_record in enumerate(processed_rows):
+                    raw_record = None if source_rows is None else raw_rows[source_rows[index]]
                     ok = await c.delivery.write_to_dlq(
                         ctx=state.ctx,
                         stage="sink_write",
                         exc=exc,
-                        record=raw_record,
+                        record=processed_record if source_rows is None else raw_record,
                         original_record=raw_record,
                         processed_record=processed_record,
+                        details={ORIGINAL_UNAVAILABLE: True} if source_rows is None else None,
                         checkpoint=checkpoint_value,
                     )
                     routed = routed and ok
@@ -411,7 +420,7 @@ class BatchLaneStrategy:
         stage_limit = max(1, stage_limit)
         ctx.metrics.runtime.process_batch_stage_limit = stage_limit
 
-        pending_batches: dict[int, tuple[Any, Any, int, Any]] = {}
+        pending_batches: dict[int, tuple[Any, Any, int, Any, Any]] = {}
         next_sequence = 0
         next_commit = 0
         source_error: BaseException | None = None
@@ -451,6 +460,7 @@ class BatchLaneStrategy:
                             batch,
                             batch_size,
                             checkpoint_value,
+                            prefix_result,
                         )
                         next_sequence += 1
                         ctx.metrics.runtime.process_batch_stage_max_in_flight = max(
@@ -603,7 +613,7 @@ class BatchLaneStrategy:
     async def _drain_ready_pipelined_arrow_batches(
         self,
         state: RunState,
-        pending_batches: dict[int, tuple[Any, Any, int, Any]],
+        pending_batches: dict[int, tuple[Any, Any, int, Any, Any]],
         next_commit: int,
         stage: Any,
         arrow_writer: Any,
@@ -613,7 +623,7 @@ class BatchLaneStrategy:
             entry = pending_batches.get(next_commit)
             if entry is None:
                 return next_commit
-            future, raw_batch, batch_size, checkpoint_value = entry
+            future, raw_batch, batch_size, checkpoint_value, prefix_result = entry
             if not future.done():
                 return next_commit
             pending_batches.pop(next_commit)
@@ -623,6 +633,7 @@ class BatchLaneStrategy:
                 raw_batch,
                 batch_size,
                 checkpoint_value,
+                prefix_result,
                 stage,
                 arrow_writer,
                 hot,
@@ -632,7 +643,7 @@ class BatchLaneStrategy:
     async def _commit_next_pipelined_arrow_batch(
         self,
         state: RunState,
-        pending_batches: dict[int, tuple[Any, Any, int, Any]],
+        pending_batches: dict[int, tuple[Any, Any, int, Any, Any]],
         next_commit: int,
         stage: Any,
         arrow_writer: Any,
@@ -641,7 +652,7 @@ class BatchLaneStrategy:
         entry = pending_batches.get(next_commit)
         if entry is None:
             return next_commit
-        future, raw_batch, batch_size, checkpoint_value = entry
+        future, raw_batch, batch_size, checkpoint_value, prefix_result = entry
         pending_batches.pop(next_commit)
         await self._resolve_pipelined_arrow_batch(
             state,
@@ -649,6 +660,7 @@ class BatchLaneStrategy:
             raw_batch,
             batch_size,
             checkpoint_value,
+            prefix_result,
             stage,
             arrow_writer,
             hot,
@@ -662,6 +674,7 @@ class BatchLaneStrategy:
         raw_batch: Any,
         batch_size: int,
         checkpoint_value: Any,
+        prefix_result: Any,
         stage: Any,
         arrow_writer: Any,
         hot: HotMetrics,
@@ -676,6 +689,13 @@ class BatchLaneStrategy:
                 c.chain.middleware_count(),
                 stage_result,
                 state.ctx,
+            )
+            changes = prefix_result.row_count_changes
+            prefix_batch = prefix_result.results[0]
+            if len(stage_result) != len(prefix_batch):
+                changes += (RowCountChange(stage.middleware, prefix_batch, stage_result),)
+            batch_result = replace(
+                batch_result, row_count_changes=changes + batch_result.row_count_changes
             )
         except Exception as exc:
             batch_result = BatchProcessResult(

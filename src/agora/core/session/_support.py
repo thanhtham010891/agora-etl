@@ -7,10 +7,13 @@ from typing import TYPE_CHECKING, Any
 
 from agora.core.checkpoint import (
     SourceIdentityMismatchError,
+    SourceIdentityMismatchPolicy,
     checkpoint_source_identity,
     is_checkpoint_capable,
 )
 from agora.core.context import PipelineContext
+from agora.core.delivery import writer_sinks
+from agora.core.errors import ResumeOverwriteError
 from agora.core.fencing import bind_run_fence
 from agora.core.metrics import PipelineMetrics
 from agora.core.runtime import DeliveryEngine
@@ -23,6 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from agora.core._executor_types import PipelineRuntimeSpec
+    from agora.core.checkpoint import Checkpoint
     from agora.core.runtime._writer_transport import WriterTransport
 
 
@@ -112,11 +116,44 @@ async def restore_checkpoint(spec: PipelineRuntimeSpec, ctx: PipelineContext) ->
         raise
 
     if checkpoint is not None:
+        _reject_resume_over_existing_output(spec, checkpoint)
         ctx.metrics.last_checkpoint = checkpoint
         ctx.log.info(
             "pipeline_checkpoint_loaded",
             checkpoint_key=spec.config.checkpoint_key,
             source=checkpoint.source,
+        )
+
+
+def _reject_resume_over_existing_output(spec: PipelineRuntimeSpec, checkpoint: Checkpoint) -> None:
+    """Stop before a resumed run replaces output it will not produce again."""
+    policy = getattr(spec.source, "_source_identity_mismatch_policy", None)
+    if (
+        policy == SourceIdentityMismatchPolicy.RESET
+        and checkpoint.source_identity != checkpoint_source_identity(spec.source)
+    ):
+        # The source discarded the cursor and re-reads everything.
+        return
+
+    sinks: list[object] = list(writer_sinks(spec.writer))
+    if spec.config.dlq is not None:
+        sinks.append(spec.config.dlq)
+    for sink in sinks:
+        describe = getattr(sink, "output_replaced_on_open", None)
+        output = describe() if callable(describe) else None
+        if not isinstance(output, str):
+            continue
+        sink_name = str(getattr(sink, "sink_name", type(sink).__name__))
+        raise ResumeOverwriteError(
+            f"Refusing to resume from a checkpoint: sink '{sink_name}' would overwrite "
+            f"existing output {output!r}, and the records in it would not be read again. "
+            "Use append=True if the sink supports it, write to a new path, or reset the "
+            "checkpoint to rebuild the output from the beginning.",
+            pipeline_id=spec.pipeline_id,
+            stage="checkpoint",
+            source_name=spec.source.source_name,
+            sink_name=sink_name,
+            checkpoint=checkpoint.value,
         )
 
 

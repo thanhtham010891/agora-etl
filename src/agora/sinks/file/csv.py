@@ -26,11 +26,14 @@ from agora.core.acceleration import (
 )
 from agora.core.data_plane import DataPlane
 from agora.core.sink import BaseSink
+from agora.sinks._buffering import buffer_records
+from agora.sinks.file._output import existing_output
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from agora.core.context import PipelineContext
+    from agora.core.writer import WriteResult
 
 T = TypeVar("T")
 logger = logstruct.getLogger(__name__)
@@ -72,7 +75,8 @@ class CsvSink(BaseSink[T], Generic[T]):
         Explicit column order.  Inferred from first row's keys if omitted.
     append:
         If ``True``, open in append mode and skip writing the header when
-        the file already exists.
+        the file already exists.  Use ``True`` with checkpointing: resuming
+        over existing output is refused otherwise.
     flush_every:
         Buffer size before an automatic flush (default: 100).
     delimiter:
@@ -106,10 +110,11 @@ class CsvSink(BaseSink[T], Generic[T]):
         self._flush_every = flush_every
         self._delimiter = delimiter
         self._encoding = encoding
-        self._buffer: list[T] = []
+        # Rendered lines, so one bad record can never block the rest.
+        self._buffer: list[str] = []
         self._header_written = False
         self._file: Any | None = None
-        self._writer: Any | None = None
+        self._columns: list[str] | None = None
         self._ctx: PipelineContext | None = None
         self._rust_arrow_writer: Any | None = None
         self._rust_arrow_writer_failed = False
@@ -117,28 +122,50 @@ class CsvSink(BaseSink[T], Generic[T]):
     def bind_context(self, ctx: Any) -> None:
         self._ctx = ctx
 
+    def has_pending_writes(self) -> bool:
+        return bool(self._buffer)
+
+    def output_replaced_on_open(self) -> str | None:
+        if self._append or self._header_written:
+            return None
+        return existing_output(self._path)
+
     async def write(self, record: T) -> None:
-        self._buffer.append(record)
+        self._buffer.append(self._render_record(record))
         if len(self._buffer) >= self._flush_every:
             await self.flush()
 
-    async def write_batch(self, records: list[T]) -> None:
-        self._buffer.extend(records)
+    async def write_batch(self, records: list[T]) -> None | list[WriteResult]:
+        results = buffer_records(records, self._render_record, self._buffer)
         if len(self._buffer) >= self._flush_every:
             await self.flush()
+        return results
 
     async def flush(self) -> None:
         if not self._buffer:
             return
-        batch = list(self._buffer)
-        rows = self._map_records_to_rows(batch)
-        await asyncio.to_thread(self._write_rows, rows)
-        del self._buffer[: len(batch)]
+        lines = list(self._buffer)
+        await asyncio.to_thread(self._write_rows, lines)
+        del self._buffer[: len(lines)]
         self._header_written = True
-        logger.debug("csv_sink_flush", path=str(self._path), count=len(rows))
+        logger.debug("csv_sink_flush", path=str(self._path), count=len(lines))
 
-    def _map_records_to_rows(self, records: list[T]) -> list[dict[str, Any]]:
-        return [self._row_mapper(record) for record in records]
+    def _render_record(self, record: T) -> str:
+        """Render one record, raising here so the error stays on that record."""
+        row = self._row_mapper(record)
+        columns = self._columns or self._fieldnames or list(row.keys())
+        line = self._render_line([row.get(name, "") for name in columns])
+        # The first valid record decides the columns.
+        self._columns = columns
+        return line
+
+    def _render_line(self, values: list[Any]) -> str:
+        out = io.StringIO(newline="")
+        _csv.writer(out, delimiter=self._delimiter).writerow(values)
+        line = out.getvalue()
+        if not line.isascii():
+            line.encode(self._encoding)
+        return line
 
     def _should_write_header(self) -> bool:
         file_exists = self._path.exists()
@@ -169,31 +196,19 @@ class CsvSink(BaseSink[T], Generic[T]):
             return None
         return self._rust_arrow_writer
 
-    def _ensure_writer(self, rows: list[dict[str, Any]]) -> None:
-        if self._writer is not None:
+    def _write_rows(self, lines: list[str]) -> None:
+        if not lines:
             return
-
-        if not rows:
-            return
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        fieldnames = self._fieldnames or list(rows[0].keys())
+        # Decide before opening: open() creates the file.
+        write_header = self._should_write_header()
         if self._file is None:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
             mode = "a" if self._append or self._header_written else "w"
             self._file = open(self._path, mode, encoding=self._encoding, newline="")  # noqa: SIM115
-        self._writer = _csv.DictWriter(
-            self._file,
-            fieldnames=fieldnames,
-            delimiter=self._delimiter,
-            extrasaction="ignore",
-        )
-        if self._should_write_header():
-            self._writer.writeheader()
-
-    def _write_rows(self, rows: list[dict[str, Any]]) -> None:
-        self._ensure_writer(rows)
-        if not rows or self._writer is None or self._file is None:
-            return
-        self._writer.writerows(rows)
+        if write_header:
+            assert self._columns is not None
+            lines = [self._render_line(list(self._columns)), *lines]
+        self._file.write("".join(lines))
         self._file.flush()
 
     def _write_arrow_batch_via_rust(self, batch: Any) -> _ArrowCsvWriteResult | None:
@@ -374,7 +389,7 @@ class CsvSink(BaseSink[T], Generic[T]):
             buffer_copy_time_ms = (time.perf_counter() - buffer_copy_t0) * 1000.0
         except pa.ArrowInvalid as exc:
             fallback_t0 = time.perf_counter()
-            rows = self._map_records_to_rows(batch.to_pylist())
+            rows = [self._render_record(record) for record in batch.to_pylist()]
             self._write_rows(rows)
             self._header_written = True
             return _ArrowCsvWriteResult(
@@ -385,7 +400,7 @@ class CsvSink(BaseSink[T], Generic[T]):
             )
         except UnicodeDecodeError as exc:
             fallback_t0 = time.perf_counter()
-            rows = self._map_records_to_rows(batch.to_pylist())
+            rows = [self._render_record(record) for record in batch.to_pylist()]
             self._write_rows(rows)
             self._header_written = True
             return _ArrowCsvWriteResult(
@@ -424,5 +439,5 @@ class CsvSink(BaseSink[T], Generic[T]):
         if self._file is not None:
             await asyncio.to_thread(self._file.close)
             self._file = None
-            self._writer = None
+            self._columns = None
         logger.info("csv_sink_closed", path=str(self._path))

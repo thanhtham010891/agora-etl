@@ -91,6 +91,9 @@ class DeliveryEngine:
     batch_flush_interval_ms: int | None = None
     _checkpoints: CheckpointManager = field(init=False, repr=False)
     _dlq: DLQWriter = field(init=False, repr=False)
+    _deferred_hooks: list[Callable[[], Awaitable[None]]] = field(
+        default_factory=list, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         self._checkpoints = CheckpointManager(
@@ -100,6 +103,7 @@ class DeliveryEngine:
             checkpoint_key=self.checkpoint_key,
             checkpoint_every=self.checkpoint_every,
             source_identity=self.checkpoint_source_identity,
+            has_pending_writes=self.transport.has_pending_writes,
         )
         self._dlq = DLQWriter(
             source_name=self.source_name,
@@ -127,10 +131,46 @@ class DeliveryEngine:
             return None
 
         async def _run_success_hooks() -> None:
-            for hook in hooks:
-                await hook()
+            self._deferred_hooks.extend(hooks)
+            await self._run_deferred_hooks()
 
         return _run_success_hooks
+
+    async def _run_deferred_hooks(self) -> None:
+        """Acknowledge handled records, unless the sink still buffers some."""
+        if self.transport.has_pending_writes():
+            return
+        hooks, self._deferred_hooks = self._deferred_hooks, []
+        for hook in hooks:
+            await hook()
+
+    @property
+    def has_deferred_commits(self) -> bool:
+        """Whether checkpoints or hooks still wait for buffered records."""
+        return bool(self._deferred_hooks) or self._checkpoints.deferred is not None
+
+    async def settle_deferred_commits(
+        self, ctx: PipelineContext, checkpoint_state: CheckpointState
+    ) -> None:
+        """Flush buffered records, then commit what was waiting for them.
+
+        Runs before the source and middlewares shut down, because hooks may
+        still need them. Sinks such as Parquet are only durable once closed.
+        """
+        if not self.has_deferred_commits:
+            return
+        try:
+            if self.transport.has_pending_writes():
+                await self.transport.flush(ctx)
+            if self.transport.has_pending_writes():
+                await self.transport.close()
+        except FenceLostError:
+            raise
+        except Exception as exc:
+            ctx.log.exception("pipeline_writer_flush_error", error=str(exc))
+            raise RecordDeliveryError(exc) from exc
+        await self._checkpoints.settle(ctx, checkpoint_state)
+        await self._run_deferred_hooks()
 
     def _uses_pending_write_owner(
         self,
@@ -197,6 +237,7 @@ class DeliveryEngine:
         checkpoint: Any | None = None,
         middleware: str | None = None,
         sink: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> bool:
         return await self._dlq.write(
             ctx,
@@ -209,6 +250,7 @@ class DeliveryEngine:
             checkpoint=checkpoint,
             middleware=middleware,
             sink=sink,
+            details=details,
         )
 
     def prepare_checkpoint(
@@ -273,6 +315,25 @@ class DeliveryEngine:
                 return
         else:
             state.ctx.metrics.records_dropped += 1
+        if state.pending_write_error is not None:
+            raise state.pending_write_error
+        if (state.pending_writes or state.pending_write_in_flight) and (
+            self.checkpoint_store is not None or on_success is not None
+        ):
+            # Earlier records are not written yet: commit in source order.
+            state.pending_drop_count += 1
+            await self._enqueue_pending_write(
+                state,
+                PendingWrite(
+                    processed=None,
+                    raw=hook_record,
+                    checkpoint=checkpoint_value,
+                    on_success=on_success,
+                    dropped=True,
+                ),
+                state.pending_write_batch_size,
+            )
+            return
         await self.save_checkpoint(state.ctx, state.checkpoint_state, checkpoint_value)
         if on_success is not None:
             await on_success()
@@ -377,6 +438,7 @@ class DeliveryEngine:
         raw_list: list[Any],
         checkpoint_list: list[CheckpointValue],
         on_success_list: list[Callable[[], Awaitable[None]] | None],
+        dropped_list: list[bool] | None = None,
     ) -> None:
         """Handle a whole-batch write failure: DLQ-route each record, accumulate
         checkpoint/hooks, then flush them together and raise if needed.
@@ -390,6 +452,7 @@ class DeliveryEngine:
             raw_list=raw_list,
             checkpoint_list=checkpoint_list,
             on_success_list=on_success_list,
+            dropped_list=dropped_list,
             sink_failure_policy=self.sink_failure_policy,
             write_to_dlq=self.write_to_dlq,
             prepare_checkpoint=self.prepare_checkpoint,
@@ -419,7 +482,7 @@ class DeliveryEngine:
         state: RunState,
         batch: list[PendingWrite],
     ) -> None:
-        state.ctx.metrics.records_written += len(batch)
+        state.ctx.metrics.records_written += sum(not item.dropped for item in batch)
 
         pending_checkpoint: Checkpoint | None = None
         pending_checkpoint_batch_size = 0
@@ -453,15 +516,25 @@ class DeliveryEngine:
 
         batch = state.pending_writes
         state.pending_writes = []
+        state.pending_drop_count = 0
+        state.pending_write_in_flight = True
+        try:
+            await self._write_pending_batch(state, batch)
+        finally:
+            state.pending_write_in_flight = False
+
+    async def _write_pending_batch(self, state: RunState, batch: list[PendingWrite]) -> None:
+        to_write = [item.processed for item in batch if not item.dropped]
+        if not to_write:
+            await self._commit_pending_write_success_batch(state, batch)
+            return
 
         try:
-            write_results, _ = await self.transport.write_batch(
-                state.ctx, [item.processed for item in batch]
-            )
+            write_results, _ = await self.transport.write_batch(state.ctx, to_write)
         except FenceLostError:
             raise
         except Exception as exc:
-            state.ctx.log.exception("pipeline_write_batch_error", batch_size=len(batch))
+            state.ctx.log.exception("pipeline_write_batch_error", batch_size=len(to_write))
             await self._flush_batch_outcomes(
                 state,
                 exc,
@@ -469,17 +542,23 @@ class DeliveryEngine:
                 raw_list=[item.raw for item in batch],
                 checkpoint_list=[item.checkpoint for item in batch],
                 on_success_list=[item.on_success for item in batch],
+                dropped_list=[item.dropped for item in batch],
             )
             return
 
-        validate_write_result_count(expected=len(batch), actual=len(write_results))
+        validate_write_result_count(expected=len(to_write), actual=len(write_results))
 
         if all(wr.ok for wr in write_results):
             await self._commit_pending_write_success_batch(state, batch)
             return
 
         outcomes: list[CommitOutcome] = []
-        for item, wr in zip(batch, write_results, strict=True):
+        remaining_results = iter(write_results)
+        for item in batch:
+            if item.dropped:
+                outcomes.append(Dropped(checkpoint=item.checkpoint, on_success=item.on_success))
+                continue
+            wr = next(remaining_results)
             outcome = await self._resolve_write_result(
                 state.ctx, wr, item.raw, item.processed, item.checkpoint, item.on_success
             )
@@ -506,6 +585,28 @@ class DeliveryEngine:
         on_success: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         on_success = self._success_hook_for(state.ctx, raw_record, result, on_success)
+        item = PendingWrite(
+            processed=result,
+            raw=raw_record,
+            checkpoint=checkpoint_value,
+            on_success=on_success,
+        )
+        if len(state.pending_writes) + 1 < writer_batch_size and not self._pending_write_uses_owner(
+            state, writer_batch_size
+        ):
+            # Hot path: nothing to flush or wake up yet.
+            state.pending_write_batch_size = writer_batch_size
+            state.pending_writes.append(item)
+            return
+        await self._enqueue_pending_write(state, item, writer_batch_size)
+
+    async def _enqueue_pending_write(
+        self,
+        state: RunState,
+        item: PendingWrite,
+        writer_batch_size: int,
+    ) -> None:
+        state.pending_write_batch_size = writer_batch_size
         uses_pending_write_owner = self._pending_write_uses_owner(state, writer_batch_size)
         if uses_pending_write_owner:
             if state.pending_write_owner_task is None:
@@ -513,24 +614,15 @@ class DeliveryEngine:
             flushed = state.pending_write_flushed
             assert flushed is not None
             flushed.clear()
-        pending_writes = state.pending_writes
-        pending_writes.append(
-            PendingWrite(
-                processed=result,
-                raw=raw_record,
-                checkpoint=checkpoint_value,
-                on_success=on_success,
-            )
-        )
-        pending_count = len(pending_writes)
+        state.pending_writes.append(item)
         if uses_pending_write_owner:
             notify = state.pending_write_notify
             assert notify is not None
             notify.set()
-            if pending_count >= writer_batch_size:
+            if state.pending_writes_full(writer_batch_size):
                 await self._wait_for_pending_write_capacity(state, writer_batch_size)
             return
-        if pending_count >= writer_batch_size:
+        if state.pending_writes_full(writer_batch_size):
             await self.flush_pending_writes(state)
 
     async def queue_processed_record(

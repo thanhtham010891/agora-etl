@@ -93,6 +93,45 @@ class BatchFailure:
     middleware: str = "unknown"
 
 
+@dataclass(slots=True)
+class RowCountChange:
+    """One Arrow stage whose output has a different number of rows."""
+
+    middleware: Any
+    before: Any
+    after: Any
+
+    def source_rows(self) -> list[int] | None:
+        """Return the input row behind each output row, or ``None`` if unknown.
+
+        Only called after a delivery failure, so filters are recomputed instead
+        of tracked for every batch. The result is checked against the batch the
+        stage really produced before it is trusted.
+        """
+        row_mask = getattr(self.middleware, "row_mask", None)
+        if not callable(row_mask):
+            return None
+        try:
+            mask = row_mask(self.before)
+            # repr() so NaN values, which never equal themselves, still match.
+            if repr(self.before.filter(mask).to_pylist()) != repr(self.after.to_pylist()):
+                return None
+            return [index for index, keep in enumerate(mask.to_pylist()) if keep]
+        except Exception:
+            return None
+
+
+def trace_source_rows(changes: tuple[RowCountChange, ...], final_count: int) -> list[int] | None:
+    """Map each final row to its original row across all count-changing stages."""
+    rows = list(range(final_count))
+    for change in reversed(changes):
+        source_rows = change.source_rows()
+        if source_rows is None:
+            return None
+        rows = [source_rows[row] for row in rows]
+    return rows
+
+
 @dataclass(frozen=True, slots=True)
 class BatchProcessResult:
     """Result of ``MiddlewareChain.process_batch()``.
@@ -105,6 +144,7 @@ class BatchProcessResult:
 
     results: list[Any | None] = field(default_factory=list)
     failure: BatchFailure | None = None
+    row_count_changes: tuple[RowCountChange, ...] = ()
 
     @property
     def ok(self) -> bool:

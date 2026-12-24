@@ -32,15 +32,28 @@ async def flush_batch_outcomes(
     write_to_dlq: Callable[..., Awaitable[bool]],
     prepare_checkpoint: Callable[[PipelineContext, Any, Any], Checkpoint | None],
     persist_checkpoint: Callable[..., Awaitable[None]],
+    dropped_list: list[bool] | None = None,
 ) -> None:
     """Route a failed batch through DLQ/checkpoint handling."""
     pending_checkpoint: Checkpoint | None = None
     pending_checkpoint_batch_size = 0
     delivered_hooks: list[Callable[[], Awaitable[None]]] = []
 
-    for raw, processed, checkpoint_value, on_success in zip(
-        raw_list, processed_list, checkpoint_list, on_success_list, strict=True
+    if dropped_list is None:
+        dropped_list = [False] * len(raw_list)
+
+    for raw, processed, checkpoint_value, on_success, dropped in zip(
+        raw_list, processed_list, checkpoint_list, on_success_list, dropped_list, strict=True
     ):
+        if dropped:
+            # Already handled before it was queued; only its commit was waiting.
+            checkpoint = prepare_checkpoint(state.ctx, state.checkpoint_state, checkpoint_value)
+            if checkpoint is not None:
+                pending_checkpoint = checkpoint
+                pending_checkpoint_batch_size += 1
+            if on_success is not None:
+                delivered_hooks.append(on_success)
+            continue
         routed = await write_to_dlq(
             ctx=state.ctx,
             stage="sink_write",

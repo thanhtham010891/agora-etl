@@ -16,7 +16,11 @@ or buffer them into JSON arrays.
 - uses `httpx`
 - optional batch mode
 - retries on `429` and `5xx`
-- flushes buffered payloads on close
+- flushes buffered payloads on close; checkpoints wait for the flush
+- in batch mode, a record whose payload cannot be built or serialized fails alone;
+  if the endpoint rejects the request, the whole batch fails
+- logs and errors show only the scheme and host of the URL, because webhook
+  tokens often sit in the path or query
 
 ## Example
 

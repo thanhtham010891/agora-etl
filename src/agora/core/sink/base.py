@@ -16,6 +16,8 @@ from agora.core.sink._support import (
 if TYPE_CHECKING:
     from types import TracebackType
 
+    from agora.core.writer import WriteResult
+
 T = TypeVar("T")
 
 
@@ -68,10 +70,32 @@ class BaseSink(ABC, Generic[T]):
         """Return the sink-side data-plane contract used by runtime planning."""
         return sink_data_plane_spec(self)
 
-    async def write_batch(self, records: list[T]) -> None:
-        """Persist a batch of records."""
+    def has_pending_writes(self) -> bool:
+        """Whether accepted records are still held only in memory.
+
+        Sinks that buffer in ``write()`` must override this. While it returns
+        ``True`` the runtime withholds checkpoints and success hooks, so a crash
+        replays the buffered records instead of skipping them.
+        """
+        return False
+
+    def output_replaced_on_open(self) -> str | None:
+        """Describe existing output this sink would replace, if any.
+
+        The runtime refuses to resume from a checkpoint into such a sink, since
+        the replaced records would not be read from the source again.
+        """
+        return None
+
+    async def write_batch(self, records: list[T]) -> None | list[WriteResult]:
+        """Persist a batch of records.
+
+        Return ``None`` when every record was accepted, or one ``WriteResult``
+        per record to report failures individually.
+        """
         for record in records:
             await self.write(record)
+        return None
 
     async def flush(self) -> None:
         """Flush any buffered data."""

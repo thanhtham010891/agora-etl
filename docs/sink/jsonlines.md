@@ -13,8 +13,13 @@ _Use this when: the output should be append-friendly, easy to inspect, and tool-
 ## Characteristics
 
 - straightforward text output
-- buffered flush behavior
-- prefers `orjson` when available
+- buffered flush behavior; checkpoints wait for the flush
+- a record that cannot be serialized fails alone and can go to the DLQ
+- overwrites the file by default; use `append=True` with
+  [checkpointing](../guides/checkpointing.md#resuming-into-a-file-sink)
+- encodes with Python's standard `json`; `orjson` is not used because of its
+  [unpatched vulnerabilities](https://osv.dev/vulnerability/CVE-2026-111182)
+- writes compact JSON, dates in ISO 8601, and NaN or infinity as `null`
 
 ## Example
 

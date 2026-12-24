@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from agora.core.checkpoint import Checkpoint, CheckpointStore, CheckpointValue, SourceIdentity
 from agora.core.dlq import DLQRecord
 from agora.core.failures import classify_failure
 from agora.core.fencing import assert_run_fence_active
+from agora.core.sink._support import sink_has_pending_writes
 from agora.core.types import CheckpointFailurePolicy, DLQFailurePolicy
 
 if TYPE_CHECKING:
@@ -56,6 +57,7 @@ class DLQWriter:
         checkpoint: Any | None = None,
         middleware: str | None = None,
         sink: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> bool:
         decision = classify_failure(exc)
         decision_data = decision.to_dict()
@@ -107,6 +109,7 @@ class DLQWriter:
                                 decision.to_dict(),
                                 getattr(exc, "dlq_details", None),
                             )
+                            | (details or {})
                         ),
                         middleware=middleware,
                         sink=sink,
@@ -114,6 +117,10 @@ class DLQWriter:
                         processed_record=self._redact(processed_record),
                     )
                 )
+                # A buffering DLQ sink has not stored the record yet, and the
+                # caller is about to treat it as safely handled.
+                if sink_has_pending_writes(self.dlq_sink):
+                    await self.dlq_sink.flush()
             return True
         except Exception as exc:
             ctx.metrics.runtime.dlq_failure_count += 1
@@ -152,6 +159,22 @@ class CheckpointManager:
     checkpoint_key: str
     checkpoint_every: int
     source_identity: Callable[[], SourceIdentity | None] | None = None
+    # Reports whether the writer still holds accepted records only in memory.
+    has_pending_writes: Callable[[], bool] = lambda: False
+    deferred: Checkpoint | None = field(default=None, init=False)
+
+    def _take_deferred(self) -> Checkpoint | None:
+        """Release the held checkpoint once every record it covers is flushed."""
+        if self.deferred is None or self.has_pending_writes():
+            return None
+        checkpoint, self.deferred = self.deferred, None
+        return checkpoint
+
+    async def settle(self, ctx: PipelineContext, checkpoint_state: CheckpointState) -> None:
+        """Persist the held checkpoint if the writer no longer buffers records."""
+        checkpoint = self._take_deferred()
+        if checkpoint is not None:
+            await self.persist(ctx, checkpoint_state, checkpoint)
 
     def prepare(
         self,
@@ -164,7 +187,7 @@ class CheckpointManager:
 
         checkpoint_state.increment()
         if not checkpoint_state.should_save(checkpoint_value, self.checkpoint_every):
-            return None
+            return self._take_deferred()
 
         return Checkpoint(
             pipeline_id=ctx.pipeline_id,
@@ -182,6 +205,12 @@ class CheckpointManager:
         *,
         batch_size: int = 1,
     ) -> None:
+        if self.has_pending_writes():
+            # Saving now would let a crash skip records that exist only in the
+            # sink's buffer. Hold the newest position until the sink flushes.
+            self.deferred = checkpoint
+            return
+        self.deferred = None
         t0 = time.monotonic()
         try:
             await assert_run_fence_active(ctx)
@@ -236,6 +265,7 @@ class CheckpointManager:
             return
         checkpoint_state.increment_by(batch_size)
         if not checkpoint_state.should_save(checkpoint_value, self.checkpoint_every):
+            await self.settle(ctx, checkpoint_state)
             return
         checkpoint = Checkpoint(
             pipeline_id=ctx.pipeline_id,

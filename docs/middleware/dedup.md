@@ -27,6 +27,10 @@ matching strategy.
 Fuzzy mode is more expensive and keeps an in-memory list of seen keys. It is
 best for modest working sets, not large-scale semantic matching.
 
+Near matches are found only among keys seen since the process started. After a
+restart, a persistent store still catches exact repeats, but not keys that are
+merely similar to ones from an earlier run.
+
 ## Store failure behavior
 
 `store_failure_policy` controls what happens if the backing dedup store fails:

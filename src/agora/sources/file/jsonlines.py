@@ -4,15 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-
-try:
-    import orjson as _json_lib
-except ImportError:
-    import json as _json_lib  # type: ignore[no-redef]
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
 import logstruct
 
+from agora.core import _json_lines
 from agora.core.acceleration import (
     AccelerationMode,
     AccelerationUnavailableError,
@@ -136,7 +132,7 @@ class JsonLinesSource(FileSource[T], Generic[T]):
                 if not stripped:
                     continue
                 try:
-                    parsed = _json_lib.loads(stripped)
+                    parsed = _json_lines.loads(stripped)
                     record = self._row_mapper(parsed)
                     if record is not None:
                         yield record
@@ -166,7 +162,7 @@ class JsonLinesSource(FileSource[T], Generic[T]):
         self._record_error_count = 0
         self._record_drop_count = 0
         row_mapper = self._row_mapper
-        json_loads = _json_lib.loads
+        json_loads = _json_lines.loads
         resume_line_number = self._resume_line_number
         emit_batch_size = self._emit_batch_size
         on_record_error = self._on_record_error
@@ -250,7 +246,7 @@ class JsonLinesSource(FileSource[T], Generic[T]):
                     batch.append((line_number, stripped, None))
                     continue
                 try:
-                    obj = _json_lib.loads(stripped)
+                    obj = _json_lines.loads(stripped)
                 except Exception as exc:
                     batch.append((line_number, stripped, exc))
                 else:

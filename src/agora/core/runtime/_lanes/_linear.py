@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from agora.core.constants import LINEAR_FLUSH_INTERVAL
 from agora.core.runtime._delivery import CheckpointState, RunState, SourceRecord
@@ -56,6 +56,10 @@ class LinearLaneStrategy:
                         ctx,
                     )
                     if result_value is None:
+                        # Records still in the Rust buffer precede this one, so
+                        # queue them first: the drop must not commit ahead.
+                        if buf.len() > 0:
+                            await self._queue_buffered(state, buf.take_batch(), batch_size)
                         await c.delivery.drop_record(
                             state,
                             source_record.checkpoint,
@@ -71,7 +75,7 @@ class LinearLaneStrategy:
                         source_record.checkpoint,
                         source_record.on_success,
                     ):
-                        if use_direct_flush:
+                        if use_direct_flush and not state.pending_writes:
                             processed_list, raw_list, checkpoint_list, on_success_list = (
                                 buf.take_flush_batch()
                             )
@@ -83,23 +87,13 @@ class LinearLaneStrategy:
                                 on_success_list=on_success_list,
                             )
                         else:
-                            batch = buf.take_batch()
-                            for processed, raw, checkpoint, on_success in batch:
-                                await c.delivery.queue_processed_record(
-                                    state,
-                                    processed,
-                                    raw,
-                                    checkpoint,
-                                    batch_size,
-                                    failure=None,
-                                    on_success=on_success,
-                                )
+                            await self._queue_buffered(state, buf.take_batch(), batch_size)
 
             except Exception as exc:
                 source_error = exc
 
             if buf.len() > 0:
-                if use_direct_flush:
+                if use_direct_flush and not state.pending_writes:
                     processed_list, raw_list, checkpoint_list, on_success_list = (
                         buf.take_flush_batch()
                     )
@@ -111,18 +105,8 @@ class LinearLaneStrategy:
                         on_success_list=on_success_list,
                     )
                 else:
-                    remaining = buf.take_batch()
-                    for processed, raw, checkpoint, on_success in remaining:
-                        await c.delivery.queue_processed_record(
-                            state,
-                            processed,
-                            raw,
-                            checkpoint,
-                            batch_size,
-                            failure=None,
-                            on_success=on_success,
-                        )
-                    await c.delivery.flush_pending_writes(state)
+                    await self._queue_buffered(state, buf.take_batch(), batch_size)
+            await c.delivery.flush_pending_writes(state)
             buf.flush_metrics_final(metrics)
             if source_error is not None:
                 raise source_error
@@ -171,3 +155,20 @@ class LinearLaneStrategy:
         await c.delivery.flush_pending_writes(state)
         if source_error is not None:
             raise source_error
+
+    async def _queue_buffered(
+        self,
+        state: RunState,
+        batch: list[tuple[Any, Any, Any, Any]],
+        batch_size: int,
+    ) -> None:
+        """Move records from the Rust buffer into the ordered pending queue."""
+        for processed, raw, checkpoint, on_success in batch:
+            await self.coordinator.delivery.queue_success_record(
+                state,
+                processed,
+                raw,
+                checkpoint,
+                batch_size,
+                on_success=on_success,
+            )

@@ -399,3 +399,36 @@ async def test_dedup_store_fail_open_passes_record_through():
     assert sink.records == ["a"]
     assert summary.records_written == 1
     assert summary.records_dropped == 0
+
+
+@pytest.mark.asyncio
+async def test_fuzzy_dedup_remembers_exact_keys_across_restarts(tmp_path) -> None:
+    async def run(names: list[str]) -> int:
+        dedup = DedupMiddleware(
+            key=lambda name: name,
+            store=SQLiteDedupStore(tmp_path / "dedup.db"),
+            strategy=FuzzyMatchStrategy(threshold=0.9),
+        )
+        summary = await Pipeline(IterableSource(names)).pipe(dedup).build(StdoutSink()).run()
+        return summary.records_written
+
+    assert await run(["coffee house", "coffee house"]) == 1
+    assert await run(["coffee house", "bakery"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", list(DedupStoreFailurePolicy))
+async def test_fuzzy_dedup_applies_store_failure_policy(policy: DedupStoreFailurePolicy) -> None:
+    class BrokenStore(InMemoryStore):
+        async def exists(self, key: str) -> bool:
+            raise RuntimeError("store down")
+
+    dedup = DedupMiddleware(
+        key=lambda name: name,
+        store=BrokenStore(),
+        strategy=FuzzyMatchStrategy(threshold=0.9),
+        store_failure_policy=policy,
+    )
+    summary = await Pipeline(IterableSource(["a"])).pipe(dedup).build(StdoutSink()).run()
+    fail_open = policy == DedupStoreFailurePolicy.FAIL_OPEN
+    assert summary.records_written == int(fail_open)

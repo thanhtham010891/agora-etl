@@ -406,7 +406,7 @@ async def test_jsonl_custom_serializer(tmp_path: Path) -> None:
 
 
 async def test_jsonl_preserves_default_str_for_unknown_values(tmp_path: Path) -> None:
-    """Unknown nested values still serialize via str(...) under orjson."""
+    """Unknown nested values still serialize via str(...)."""
     output = tmp_path / "output.jsonl"
     sink = JsonLinesSink(path=output)
 
